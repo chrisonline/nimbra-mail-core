@@ -1147,9 +1147,13 @@ pub struct Client {
     /// The user's own folders are looked at each time for new mail too, not only every
     /// `SLOW_SYNC` (`Provider::watch_elsewhere`): mail filed there notifies.
     elsewhere: std::sync::atomic::AtomicBool,
-    /// The server is Proton Mail Bridge, as its folders were last listed (`bridge_layout`):
-    /// a label there is one of its folders or one of its labels (`mail::Proton`).
+    /// The server is Proton Mail Bridge, as its folders were last listed (`bridge_layout`)
+    /// and as it says itself (`says_proton`): a label there is one of its folders or one of
+    /// its labels (`mail::Proton`).
     proton: std::sync::atomic::AtomicBool,
+    /// What the server's IMAP ID said, once asked: whether it is Proton's
+    /// (`says_proton`). Asked only of a server laid out as Bridge is.
+    said_proton: Mutex<Option<bool>>,
     /// When each label was last counted (`Provider::count_clock`).
     clock: crate::listing::CountClock,
     /// The log already said Gmail's All Mail is not shown in IMAP (`unread_elsewhere`).
@@ -1371,6 +1375,7 @@ impl Client {
             inbox_retry: Mutex::new(false),
             elsewhere: std::sync::atomic::AtomicBool::new(false),
             proton: std::sync::atomic::AtomicBool::new(false),
+            said_proton: Mutex::new(None),
             clock: crate::listing::CountClock::default(),
             no_all_mail_said: std::sync::atomic::AtomicBool::new(false),
             elsewhere_kept: Mutex::default(),
@@ -1588,6 +1593,21 @@ impl Client {
         self.proton.load(Ordering::Relaxed)
     }
 
+    /// Whether the server's IMAP ID (RFC 2971) says it is Proton's: Bridge answers with
+    /// its name, "Proton Mail Bridge". Asked once it answers; one that does not is not.
+    fn says_proton(&self, connection: &mut Connection) -> bool {
+        if let Some(said) = *self.said_proton.lock().unwrap() {
+            return said;
+        }
+        // Refused or cut off: not Proton's this time, asked again at the next listing.
+        let Ok(answer) = connection.session.run_command_and_read_response("ID NIL") else {
+            return false;
+        };
+        let said = id_says_proton(&answer);
+        *self.said_proton.lock().unwrap() = Some(said);
+        said
+    }
+
     /// The folders and what each is for. Special-use attributes first; names when the
     /// server has none (Sent, Sent Items, Deleted Messages…).
     fn folders(&self, connection: &mut Connection) -> Result<Vec<Folder>> {
@@ -1601,20 +1621,22 @@ impl Client {
                 .filter(|name| folder_name_ok(name.name()))
                 .map(|name| (name.name(), name.delimiter())),
         );
-        self.proton.store(
-            bridge_layout(names.iter().map(|name| {
-                let selectable = !name.attributes().iter().any(|a| {
-                    matches!(a, imap_proto::NameAttribute::NoSelect)
-                        || matches!(
-                            a,
-                            imap_proto::NameAttribute::Extension(e)
-                                if e.eq_ignore_ascii_case("\\NonExistent")
-                        )
-                });
-                (name.name(), selectable)
-            })),
-            Ordering::Relaxed,
-        );
+        // Bridge's layout alone is not Bridge: Dovecot lists "Folders" and "Labels" the
+        // same way when they are only parents (mail copied over from Proton, say), and
+        // there a label's copy is the message itself. The server has to say it is Proton's.
+        let layout = bridge_layout(names.iter().map(|name| {
+            let selectable = !name.attributes().iter().any(|a| {
+                matches!(a, imap_proto::NameAttribute::NoSelect)
+                    || matches!(
+                        a,
+                        imap_proto::NameAttribute::Extension(e)
+                            if e.eq_ignore_ascii_case("\\NonExistent")
+                    )
+            });
+            (name.name(), selectable)
+        }));
+        let proton = layout && self.says_proton(connection);
+        self.proton.store(proton, Ordering::Relaxed);
         let gmail = self.servers.is_gmail();
         let zoho = self.servers.imap.is_zoho();
         let found: Vec<(Folder, bool)> = names
@@ -3599,6 +3621,7 @@ impl Client {
                     &remove_folders,
                     back.is_some(),
                     way_back,
+                    folders.iter().find(|f| f.role == Role::Archive),
                 );
                 add_folders.retain(|f| !tag(f));
                 remove_folders.retain(|f| !tag(f));
@@ -4910,7 +4933,7 @@ impl Provider for Client {
             self.folders(connection)?;
             let path = label_path(name)?.join("/");
             let name = if self.is_bridge() {
-                Proton::Folders.inside(&path)
+                bridge_name(&path, Proton::Folders)?
             } else {
                 path
             };
@@ -4938,12 +4961,20 @@ impl Provider for Client {
             self.folders(connection)?;
             let hierarchy = self.hierarchy.lock().unwrap().clone();
             // On Proton Mail Bridge, a new path outside its Folders and Labels stays in the
-            // one it was in.
+            // one it was in: a folder stays a folder and a label a label.
             let place = Proton::part(&hierarchy.path(&from))
                 .filter(|_| self.is_bridge())
                 .map(|(place, _)| place);
             let name = match place {
-                Some(place) => place.inside(name),
+                Some(place) => {
+                    let name = bridge_name(name, place)?;
+                    if Proton::part(&name).map(|(to, _)| to) != Some(place) {
+                        bail!(
+                            "On Proton Mail, a folder cannot become a label, or a label a folder."
+                        );
+                    }
+                    name
+                }
                 None => name.to_string(),
             };
             let to = hierarchy.folder(&name)?;
@@ -6775,6 +6806,26 @@ fn one_per_role(found: Vec<(Folder, bool)>) -> Vec<Folder> {
         .collect()
 }
 
+/// A path for a new or renamed mailbox on Proton Mail Bridge: inside `place` unless it
+/// names Folders or Labels itself ("Labels/Todo"). Proton's labels do not nest.
+fn bridge_name(path: &str, place: Proton) -> Result<String> {
+    let name = place.inside(path);
+    if let Some((Proton::Labels, rest)) = Proton::part(&name)
+        && rest.contains('/')
+    {
+        bail!("On Proton Mail, a label cannot go inside another label.");
+    }
+    Ok(name)
+}
+
+/// Whether an answer to IMAP ID (`* ID ("name" "Proton Mail Bridge" …)`) is Proton's.
+fn id_says_proton(answer: &[u8]) -> bool {
+    String::from_utf8_lossy(answer).lines().any(|line| {
+        let line = line.to_ascii_lowercase();
+        line.starts_with("* id ") && line.contains("proton")
+    })
+}
+
 /// Whether a folder is one of Proton Mail Bridge's labels ("Labels/Todo", `mail::Proton`),
 /// on a server that is Bridge.
 fn is_bridge_label(folder: &Folder) -> bool {
@@ -6787,6 +6838,10 @@ fn is_bridge_label(folder: &Folder) -> bool {
 /// copy in each label it loses is expunged, which Bridge takes as that label taken off it.
 /// The message stays in its folder either way. With `back` (out of Trash or Spam), a
 /// message leaving the bin gets its own labels back (`way_back`), where it has them.
+///
+/// A copy is never expunged when it is the last one known of its message (its folder's
+/// copy not here): it moves to `archive` instead, or stays where it is without one, so
+/// no change of labels can take mail away.
 fn bridge_labels(
     held: &mut Held,
     copies: &[(Folder, u32, Entry)],
@@ -6794,6 +6849,7 @@ fn bridge_labels(
     remove: &[Folder],
     back: bool,
     way_back: impl Fn(&str) -> Option<Vec<Folder>>,
+    archive: Option<&Folder>,
 ) {
     let mut by_message: BTreeMap<&str, Vec<&(Folder, u32, Entry)>> = BTreeMap::new();
     for copy in copies {
@@ -6819,10 +6875,18 @@ fn bridge_labels(
                 held.copy(source, &target.name);
             }
         }
-        for copy in copies
+        let (leaving, staying): (Vec<_>, Vec<_>) = copies
             .iter()
-            .filter(|c| is_bridge_label(&c.0) && removed(&c.0.name))
-        {
+            .partition(|c| is_bridge_label(&c.0) && removed(&c.0.name));
+        let mut leaving = leaving.into_iter();
+        if staying.is_empty() {
+            // Its last copies: one goes to Archive, so the message is still somewhere.
+            match (leaving.next(), archive) {
+                (Some(last), Some(archive)) => held.move_to(last, &archive.name),
+                _ => continue,
+            }
+        }
+        for copy in leaving {
             held.delete(copy);
         }
     }
@@ -8427,6 +8491,7 @@ mod tests {
             std::slice::from_ref(&waiting),
             false,
             none,
+            None,
         );
         assert_eq!(
             held.copies,
@@ -8444,6 +8509,7 @@ mod tests {
             &[],
             false,
             none,
+            None,
         );
         assert_eq!(
             held.copies,
@@ -8463,12 +8529,75 @@ mod tests {
             std::slice::from_ref(&trash),
             true,
             way,
+            None,
         );
         assert_eq!(
             held.copies,
             [(("Trash".to_string(), "Labels/Todo".to_string()), vec![4])]
         );
         assert!(held.deletes.is_empty());
+
+        // A label's copy that is all there is of its message (its folder's not here) is
+        // never expunged: it goes to Archive, or stays without one.
+        let archive = folder("Archive", Role::Archive);
+        let copies = [copy(&waiting, 5, "<c@x>"), copy(&todo, 6, "<c@x>")];
+        let mut held = Held::default();
+        bridge_labels(
+            &mut held,
+            &copies,
+            &[],
+            &[waiting.clone(), todo.clone()],
+            false,
+            none,
+            Some(&archive),
+        );
+        assert_eq!(
+            held.moves,
+            [(
+                ("Labels/Waiting".to_string(), "Archive".to_string()),
+                vec![5]
+            )]
+        );
+        assert_eq!(held.deletes, [("Labels/Todo".to_string(), vec![6])]);
+        let mut held = Held::default();
+        bridge_labels(
+            &mut held,
+            &copies[..1],
+            &[],
+            std::slice::from_ref(&waiting),
+            false,
+            none,
+            None,
+        );
+        assert!(held.moves.is_empty() && held.deletes.is_empty());
+    }
+
+    #[test]
+    fn proton_is_known_by_what_its_imap_id_says() {
+        assert!(id_says_proton(
+            b"* ID (\"name\" \"Proton Mail Bridge\" \"version\" \"3.27.2\" \"vendor\" \"Proton AG\")\r\n"
+        ));
+        assert!(!id_says_proton(
+            b"* ID (\"name\" \"Dovecot\")\r\n* OK Labels/Proton\r\n"
+        ));
+        assert!(!id_says_proton(b"* ID NIL\r\n"));
+        assert!(!id_says_proton(b""));
+    }
+
+    #[test]
+    fn on_proton_bridge_new_names_go_inside_folders_and_labels_do_not_nest() {
+        let name = |path: &str, place| bridge_name(path, place).ok();
+        assert_eq!(
+            name("Work/Clients", Proton::Folders).as_deref(),
+            Some("Folders/Work/Clients")
+        );
+        assert_eq!(name("Todo", Proton::Labels).as_deref(), Some("Labels/Todo"));
+        assert_eq!(
+            name("Labels/Todo", Proton::Folders).as_deref(),
+            Some("Labels/Todo")
+        );
+        assert_eq!(name("Todo/Soon", Proton::Labels), None);
+        assert_eq!(name("Labels/Todo/Soon", Proton::Folders), None);
     }
 
     #[test]
@@ -10591,6 +10720,9 @@ mod live {
         })
         .unwrap();
         c.state.lock().unwrap().one_folder = true;
+        // Dovecot's layout is Bridge's, but Dovecot does not say it is Proton's: it is
+        // taken here as having said so (`says_proton`).
+        *c.said_proton.lock().unwrap() = Some(true);
         let labels = c.labels().unwrap();
         assert!(
             c.is_bridge(),
