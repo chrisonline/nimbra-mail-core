@@ -4,6 +4,10 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Fixed
+- Proton Mail Bridge, and other servers that keep each message in one folder: Done on a mail of the user's own that came back to the inbox (a reply also sent to an address that forwards here) did nothing, and the mail was back at the next look. It is in Sent and in the inbox with one Message-ID, and the copy in Sent was taken for where it stays. The inbox's copy now moves to Archive.
+- Proton Mail Bridge: the draft of a sent message could stay in Drafts. Bridge gives a draft a new UID moments after it is saved, so the one deleted was no longer there. A draft not under its UID any more is now found by its Message-ID, when it is sent, discarded or saved again.
+
 ## [0.1.91] - 2026-12-17
 
 ### Breaking
