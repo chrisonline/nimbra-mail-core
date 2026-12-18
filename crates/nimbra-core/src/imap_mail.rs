@@ -4826,28 +4826,25 @@ impl Client {
         self.save();
     }
 
-    /// The Message-ID of the draft `id`: as it was saved, or as the index has it.
+    /// The Message-ID Nimbra gave the draft `id` as it saved it, while that save is among
+    /// the last `SAVED_DRAFTS_KEPT`. Never the index's: a draft another client saved may
+    /// keep its Message-ID from one save to the next, and that client's newer save is not
+    /// this one to take out.
     fn draft_message_id(&self, id: &str) -> Option<String> {
         let saved = self.saved_drafts.lock().unwrap();
-        if let Some((_, message_id)) = saved.iter().find(|(key, _)| key == id) {
-            return Some(message_id.clone());
-        }
-        drop(saved);
-        let (folder, validity, uid) = parse_key(id).ok()?;
-        let state = self.state.lock().unwrap();
-        let known = state.folders.get(&folder)?;
-        (known.uid_validity == validity)
-            .then(|| known.messages.get(&uid))
-            .flatten()
-            .map(|entry| entry.message_id.clone())
+        saved
+            .iter()
+            .find(|(key, _)| key == id)
+            .map(|(_, message_id)| message_id.clone())
     }
 
     /// Takes the draft `id` off the server, leaving the index to `drafts_changed`.
     ///
     /// Proton Mail Bridge gives a draft a new UID moments after it is saved, once Proton has
     /// it, and deleting a UID that is gone is no error: the draft of a sent message stayed
-    /// in Drafts. One not under its UID any more is found by its Message-ID, which every
-    /// save makes anew, so no other draft (nor a later save of this one) is taken.
+    /// in Drafts. One Nimbra saved that is not under its UID any more is found by the
+    /// Message-ID it was saved with, which every save makes anew, so no other draft (nor a
+    /// later save of this one) is taken.
     fn remove_draft(&self, id: &str) -> Result<()> {
         let (folder, validity, uid) = parse_key(id)?;
         let message_id = self.draft_message_id(id);
@@ -4869,16 +4866,21 @@ impl Client {
             if role != Role::Drafts {
                 bail!("unexpected draft id");
             }
-            let here = connection.session.uid_search(format!("UID {uid}"))?;
+            // Only a draft Nimbra saved is looked for under another UID; any other is taken
+            // out by its own, as before.
             let uid = match &message_id {
-                _ if here.contains(&uid) => uid,
                 Some(message_id) => {
-                    match find_by_message_id(&mut connection.session, message_id)? {
-                        Some(uid) => uid,
-                        None => return Ok(()),
+                    let here = connection.session.uid_search(format!("UID {uid}"))?;
+                    if here.contains(&uid) {
+                        uid
+                    } else {
+                        match find_by_message_id(&mut connection.session, message_id)? {
+                            Some(uid) => uid,
+                            None => return Ok(()),
+                        }
                     }
                 }
-                None => return Ok(()),
+                None => uid,
             };
             let entry = Entry {
                 message_id: String::new(),
